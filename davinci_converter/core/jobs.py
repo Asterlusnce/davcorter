@@ -57,6 +57,8 @@ class JobQueue:
 
     def move(self, job: Job, delta: int) -> bool:
         with self.lock:
+            if job not in self.jobs or job.status != QUEUED:
+                return False
             i = self.jobs.index(job)
             j = i + delta
             if not 0 <= j < len(self.jobs) or self.jobs[j].status != QUEUED:

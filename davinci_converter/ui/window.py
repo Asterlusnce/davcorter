@@ -14,7 +14,8 @@ from ..core.codecs import codec_info
 from ..core.dryrun import build_plan_text
 from ..core.estimate import estimate_total
 from ..core.ffmpeg import (TOOLS, resolve_tools, check_nvenc_support,
-                           check_nvdec_support, check_nvenc_works)
+                           check_nvdec_support, check_nvenc_works,
+                           check_nvdec_works)
 from ..core.ffmpeg_cmd import build_ffmpeg_cmd
 from ..core.jobs import (Job, JobQueue, plan_jobs, resolve_conflicts,
                          QUEUED, RUNNING, DONE, FAILED, SKIPPED, CANCELLED,
@@ -44,6 +45,7 @@ class ConverterWindow(Adw.ApplicationWindow):
         self.set_default_size(720, 900)
 
         self.ready = False
+        self._force_close = False
         self.config = load_config()
         resolve_tools(self.config.get("ffmpeg_path", ""))
         self.has_nvenc = check_nvenc_support() if TOOLS.found else False
@@ -102,11 +104,31 @@ class ConverterWindow(Adw.ApplicationWindow):
 
         self.ready = True
         self.refresh_derived()
+        self.connect("close-request", self._on_close_request)
 
         if not TOOLS.found:
             GLib.idle_add(self._show_missing_deps_idle)
         else:
-            self.verify_nvenc_async()
+            self.verify_hw_async()
+
+    def _on_close_request(self, _win) -> bool:
+        if self._force_close or self.queue.active_workers == 0:
+            return False
+
+        def _quit():
+            self.runner.cancel_all()
+            self._force_close = True
+            self.close()
+
+        confirm_dialog(
+            self,
+            "Conversions still running",
+            "Closing now will cancel active FFmpeg jobs and discard unfinished outputs.",
+            "Cancel & Quit",
+            _quit,
+            destructive=True,
+        )
+        return True
 
     # ================= small utilities =================
 
@@ -116,7 +138,10 @@ class ConverterWindow(Adw.ApplicationWindow):
     def open_path(self, path: str) -> None:
         if os.path.exists(path):
             import subprocess
-            subprocess.Popen(["xdg-open", path])
+            try:
+                subprocess.Popen(["xdg-open", path])
+            except OSError as e:
+                self.show_toast(f"Could not open path: {e}")
         else:
             self.show_toast("Path does not exist yet")
 
@@ -147,18 +172,26 @@ class ConverterWindow(Adw.ApplicationWindow):
 
     # ================= hardware =================
 
-    def verify_nvenc_async(self) -> None:
-        if not self.has_nvenc:
+    def verify_hw_async(self) -> None:
+        check_enc = self.has_nvenc
+        check_dec = self.has_nvdec
+        if not check_enc and not check_dec:
             return
 
         def worker():
-            if not check_nvenc_works():
-                run_on_main(self._nvenc_unusable)
+            enc_ok = check_nvenc_works() if check_enc else False
+            dec_ok = check_nvdec_works() if check_dec else False
+            if (check_enc and not enc_ok) or (check_dec and not dec_ok):
+                run_on_main(self._hw_verified, enc_ok, dec_ok)
         threading.Thread(target=worker, daemon=True).start()
 
-    def _nvenc_unusable(self) -> None:
-        self.has_nvenc = False
-        self.settings_page.set_gpu_switch(False)
+    def _hw_verified(self, enc_ok: bool, dec_ok: bool) -> None:
+        if not enc_ok:
+            self.has_nvenc = False
+            self.settings_page.set_gpu_switch(False)
+        if not dec_ok:
+            self.has_nvdec = False
+            self.settings_page.set_hwaccel_decode_switch(False)
         self.settings_page.set_hw_availability(self.has_nvenc, self.has_nvdec)
         self.refresh_derived()
 
@@ -173,7 +206,7 @@ class ConverterWindow(Adw.ApplicationWindow):
         self.refresh_files_ui()
         if TOOLS.found:
             self.show_toast(f"Using {TOOLS.ffmpeg}")
-            self.verify_nvenc_async()
+            self.verify_hw_async()
         else:
             self.show_toast("ffmpeg/ffprobe not found at that path")
 
@@ -376,7 +409,8 @@ class ConverterWindow(Adw.ApplicationWindow):
     def update_overall(self) -> None:
         self.queue_page.update_overall(self.queue.snapshot(),
                                        self.queue.active_workers,
-                                       self.runner.batch_started)
+                                       self.runner.batch_started,
+                                       self.runner.batch_initial_done)
         self.queue_btn.set_visible(self.stack.get_visible_child_name() == "settings"
                                    and bool(self.queue.snapshot()))
 

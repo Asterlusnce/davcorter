@@ -325,6 +325,9 @@ class SettingsPage:
     def set_gpu_switch(self, active: bool) -> None:
         self.use_gpu_row.set_active(active)
 
+    def set_hwaccel_decode_switch(self, active: bool) -> None:
+        self.hwaccel_decode_row.set_active(active)
+
     # ================= handlers =================
 
     def _on_preset_changed(self, row, _pspec):
@@ -370,7 +373,13 @@ class SettingsPage:
 
         def on_response(d, response):
             if response == Gtk.ResponseType.ACCEPT:
-                self.win.add_input_files([f.get_path() for f in d.get_files() if f.get_path()])
+                model = d.get_files()
+                paths = []
+                for i in range(model.get_n_items()):
+                    item = model.get_item(i)
+                    if item and item.get_path():
+                        paths.append(item.get_path())
+                self.win.add_input_files(paths)
             self._chooser = None
         dialog.connect("response", on_response)
         self._chooser = dialog
@@ -396,10 +405,15 @@ class SettingsPage:
 
     def set_hw_availability(self, has_nvenc: bool, has_nvdec: bool) -> None:
         nvenc = "✅ NVENC available" if has_nvenc else "⚠️ NVENC not usable — CPU encoding"
-        nvdec = "✅ NVDEC available" if has_nvdec else "NVDEC not detected"
+        nvdec = "✅ NVDEC available" if has_nvdec else "NVDEC not usable — CPU decoding"
         self.hw_group.set_description(f"{nvenc} · {nvdec}. Everything works CPU-only too.")
         self.use_gpu_row.set_sensitive(has_nvenc)
         self.hwaccel_decode_row.set_sensitive(has_nvdec)
+        self.hwaccel_decode_row.set_subtitle(
+            "Decode the source on GPU to cut CPU load — works with any output codec. "
+            "Falls back to CPU automatically if it fails." if has_nvdec else
+            "Not usable — no CUDA/NVDEC GPU detected"
+        )
 
     def update_controls(self, s: ConversionSettings, has_nvenc: bool, has_nvdec: bool) -> None:
         """Enable/disable rows and set helper subtitles for the current settings."""

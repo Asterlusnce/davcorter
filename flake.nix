@@ -27,7 +27,6 @@
         nativeBuildInputs = [
           pkgs.wrapGAppsHook4
           pkgs.gobject-introspection
-          pkgs.makeWrapper
         ];
 
         buildInputs = [
@@ -55,9 +54,9 @@
         EOF
         chmod +x $out/bin/davinci-converter
 
-        cat > $out/share/applications/sh.asterlusnce.davinciconverter.desktop <<EOF
+        cat > $out/share/applications/sh.asterlusnce.davcorter.desktop <<EOF
         [Desktop Entry]
-        Name=DaVinci Converter
+        Name=DavCorter
         Comment=Video and audio converter for DaVinci Resolve
         Exec=davinci-converter
         Icon=video-x-generic
@@ -67,12 +66,13 @@
         EOF
         '';
 
-        postFixup = ''
-          wrapProgram $out/bin/davinci-converter \
+        preFixup = ''
+          gappsWrapperArgs+=(
             --prefix PATH : ${pkgs.lib.makeBinPath [
               pkgs.ffmpeg-full
               pkgs.xdg-utils
             ]}
+          )
         '';
       };
 

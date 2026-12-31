@@ -32,6 +32,7 @@ class Runner:
         self.on_log = on_log
         self.on_batch_done = on_batch_done
         self.batch_started: Optional[float] = None
+        self.batch_initial_done: int = 0
         self.log_lines: list[str] = []
 
     # ---------- public API (called from the UI thread) ----------
@@ -45,6 +46,7 @@ class Runner:
             spawn = max(0, min(parallel, queued + busy) - q.active_workers)
             if spawn and q.active_workers == 0:
                 self.batch_started = time.monotonic()
+                self.batch_initial_done = sum(1 for j in q.jobs if j.status in TERMINAL)
                 self.log_lines = []
             q.active_workers += spawn
         for _ in range(spawn):
@@ -91,19 +93,21 @@ class Runner:
                     return j
             q.active_workers -= 1
             last = q.active_workers == 0
+            logs = list(self.log_lines) if last else None
         if last:
-            self.on_batch_done(list(self.log_lines))
+            self.on_batch_done(logs)
         return None
 
     def _finish(self, job: Job, status: str, message: str) -> None:
-        job.status, job.message = status, message
-        if status == DONE:
-            job.progress = 1.0
+        with self.queue.lock:
+            job.status, job.message = status, message
+            if status == DONE:
+                job.progress = 1.0
+            self.log_lines.append(
+                f"{status.upper()}: {job.input_path} -> {job.output_path} — {message}")
         self.on_update(job)
         name = os.path.basename(job.input_path)
         self.on_log(f"{_STATUS_ICONS.get(status, '?')} {name}: {message}")
-        self.log_lines.append(
-            f"{status.upper()}: {job.input_path} -> {job.output_path} — {message}")
 
     def _run_job(self, job: Job) -> None:
         s = job.settings
@@ -173,8 +177,10 @@ class Runner:
                 errors="replace", bufsize=1)
         except OSError as e:
             return 127, f"Could not start ffmpeg: {e}"
-        job.proc = proc
-        if job.cancel_requested:        # cancel pressed between claim and Popen
+        with self.queue.lock:
+            job.proc = proc
+            cancelled = job.cancel_requested
+        if cancelled:                   # cancel pressed between claim and Popen
             _terminate(proc)
 
         def drain():
@@ -198,7 +204,8 @@ class Runner:
                     self.on_update(job)
         rc = proc.wait()
         t.join(timeout=2)
-        job.proc = None
+        with self.queue.lock:
+            job.proc = None
         return rc, "\n".join(tail)
 
 
@@ -209,7 +216,15 @@ def _terminate(proc) -> None:
         proc.terminate()
     except OSError:
         return
-    threading.Timer(5, lambda: proc.kill() if proc.poll() is None else None).start()
+
+    def _force_kill():
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            pass
+
+    threading.Timer(5, _force_kill).start()
 
 
 def _remove_quietly(path: str) -> None:

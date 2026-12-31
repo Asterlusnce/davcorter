@@ -15,8 +15,8 @@ class Preset:
 def _p(name, kind, summary, codec, res, quality="Medium (Balanced)", audio="PCM 16-bit"):
     return Preset(name, kind, summary, dict(
         video_mode=VIDEO_MODES[0], video_codec=codec, resolution=res,
-        quality=quality, audio_codec=audio, output_type=OUTPUT_TYPES[0],
-        convert_audio=True,
+        quality=quality, audio_codec=audio, sample_rate="Original",
+        output_type=OUTPUT_TYPES[0], convert_audio=True,
     ))
 
 

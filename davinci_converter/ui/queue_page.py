@@ -153,7 +153,8 @@ class QueuePage:
             if w.row.get_parent() is not None:
                 self.listbox.remove(w.row)
         for j in jobs:
-            self.listbox.append(self.rows[j].row)
+            if j in self.rows:
+                self.listbox.append(self.rows[j].row)
 
     def remove_job(self, job: Job) -> None:
         w = self.rows.pop(job, None)
@@ -162,7 +163,8 @@ class QueuePage:
 
     # ---------- overall progress ----------
 
-    def update_overall(self, jobs: list, active_workers: int, batch_started) -> None:
+    def update_overall(self, jobs: list, active_workers: int, batch_started,
+                       batch_initial_done: int = 0) -> None:
         n = len(jobs)
         self.title.set_label(f"Queue — {n} file(s)")
         if not n:
@@ -172,8 +174,9 @@ class QueuePage:
             self.progress_eta.set_label("")
             self.start_btn.set_sensitive(False)
             return
-        frac = sum(1.0 if j.status in TERMINAL else (j.progress if j.status == RUNNING else 0.0)
-                   for j in jobs) / n
+        total_prog = sum(1.0 if j.status in TERMINAL else (j.progress if j.status == RUNNING else 0.0)
+                         for j in jobs)
+        frac = total_prog / n
         done = sum(1 for j in jobs if j.status in TERMINAL)
         self.progress_bar.set_fraction(frac)
         self.progress_bar.set_text(f"{done}/{n}")
@@ -185,11 +188,13 @@ class QueuePage:
         else:
             queued = sum(1 for j in jobs if j.status == QUEUED)
             self.progress_status.set_label(f"Idle — {queued} waiting" if queued else "All done")
-        if running and batch_started and frac > 0.02:
+        batch_n = max(1, n - batch_initial_done)
+        batch_frac = max(0.0, min(1.0, (total_prog - batch_initial_done) / batch_n))
+        if running and batch_started and batch_frac > 0.02:
             import time
             elapsed = time.monotonic() - batch_started
             self.progress_eta.set_label(
-                f"Estimated time remaining: {format_time(elapsed * (1 - frac) / frac)}")
+                f"Estimated time remaining: {format_time(elapsed * (1 - batch_frac) / batch_frac)}")
         else:
             self.progress_eta.set_label("")
         self.start_btn.set_sensitive(active_workers == 0 and any(j.status == QUEUED for j in jobs))
