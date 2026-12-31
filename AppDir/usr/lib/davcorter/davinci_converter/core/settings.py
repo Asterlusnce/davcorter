@@ -32,16 +32,39 @@ class ConversionSettings:
 
     @classmethod
     def from_json(cls, data: dict) -> "ConversionSettings":
+        if not isinstance(data, dict):
+            return cls()
         data = dict(data)
-        # Migrate older configs
+        # Migrate older configs and validate enum fields
         if data.get("preset") not in PRESET_BY_NAME:
             data["preset"] = "Custom"
         if "on_exists" not in data:
             data["on_exists"] = EXISTS_OPTIONS[2] if data.get("overwrite") else EXISTS_OPTIONS[0]
-        if data.get("filename_mode") not in FILENAME_MODES:
-            data["filename_mode"] = FILENAME_MODES[0]
+        if data.get("on_exists") not in EXISTS_OPTIONS:
+            data["on_exists"] = EXISTS_OPTIONS[0]
+        if data.get("video_mode") not in VIDEO_MODES:
+            data["video_mode"] = VIDEO_MODES[0]
+        if data.get("resolution") not in RESOLUTIONS:
+            data["resolution"] = "720p"
         if data.get("video_codec") not in CODECS:
             data["video_codec"] = C_LB
+        if data.get("quality") not in QUALITIES:
+            data["quality"] = QUALITIES[0]
+        if data.get("audio_codec") not in AUDIO_CODECS:
+            data["audio_codec"] = AUDIO_CODECS[0]
+        if data.get("sample_rate") not in SAMPLE_RATES:
+            data["sample_rate"] = SAMPLE_RATES[0]
+        if data.get("output_type") not in OUTPUT_TYPES:
+            data["output_type"] = OUTPUT_TYPES[0]
+        if data.get("filename_mode") not in FILENAME_MODES:
+            data["filename_mode"] = FILENAME_MODES[0]
+        if not isinstance(data.get("custom_suffix"), str):
+            data["custom_suffix"] = "_custom"
+        try:
+            pj = int(data.get("parallel_jobs", 1))
+        except (TypeError, ValueError):
+            pj = 1
+        data["parallel_jobs"] = max(1, min(pj, 4))
         valid = {f.name for f in dataclasses.fields(cls)}
         return cls(**{k: v for k, v in data.items() if k in valid})
 

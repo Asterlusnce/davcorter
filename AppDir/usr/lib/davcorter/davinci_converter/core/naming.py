@@ -9,7 +9,7 @@ def get_audio_codec_name(audio_codec: str) -> str:
     return {
         "PCM 16-bit": "pcm_s16le", "PCM 24-bit": "pcm_s24le",
         "FLAC": "flac", "AAC": "aac", "MP3": "libmp3lame",
-    }[audio_codec]
+    }.get(audio_codec, "pcm_s16le")
 
 
 def get_audio_quality(audio_codec: str, quality: str) -> Optional[str]:
@@ -22,11 +22,25 @@ def get_audio_quality(audio_codec: str, quality: str) -> Optional[str]:
     return None
 
 
-def get_output_extension(video_codec: str, output_type: str, audio_codec: str) -> str:
+def get_output_extension(video_codec: str, output_type: str, audio_codec: str,
+                         video_mode: str = "", input_file: str = "",
+                         convert_audio: bool = True) -> str:
     if output_type == "Audio only":
         if audio_codec.startswith("PCM"):
             return "wav"
         return {"FLAC": "flac", "AAC": "m4a", "MP3": "mp3"}.get(audio_codec, "flac")
+    if video_mode.startswith("Copy"):
+        in_ext = os.path.splitext(input_file)[1].lstrip(".").lower() if input_file else ""
+        if in_ext in ("mov", "mkv", "mp4"):
+            if convert_audio and output_type != "Video only":
+                if in_ext == "mp4" and audio_codec.startswith("PCM"):
+                    return "mov"
+                if in_ext == "mov" and audio_codec == "FLAC":
+                    return "mkv"
+            return in_ext
+        if in_ext == "webm":
+            return "mkv" if (convert_audio and output_type != "Video only") else "webm"
+        return "mkv" if (convert_audio and audio_codec == "FLAC") else "mov"
     if codec_info(video_codec).family in ("dnxhr", "prores", "mjpeg"):
         return "mov"
     return "mp4"
@@ -51,7 +65,7 @@ def get_suffix(s: ConversionSettings) -> str:
     if mode.startswith("Same"):
         return ""
     if mode.startswith("Custom"):
-        return s.custom_suffix
+        return s.custom_suffix.replace("/", "_").replace("\\", "_").replace("\x00", "")
     if s.output_type == "Audio only":
         return "_audio"
     if mode.startswith("Add suffix"):
@@ -61,7 +75,11 @@ def get_suffix(s: ConversionSettings) -> str:
 
 def get_output_path(input_file: str, output_folder: str, s: ConversionSettings) -> str:
     stem = os.path.splitext(os.path.basename(input_file))[0]
-    ext = get_output_extension(s.video_codec, s.output_type, s.audio_codec)
+    ext = get_output_extension(
+        s.video_codec, s.output_type, s.audio_codec,
+        video_mode=s.video_mode, input_file=input_file,
+        convert_audio=s.convert_audio,
+    )
     return os.path.join(output_folder, f"{stem}{get_suffix(s)}.{ext}")
 
 

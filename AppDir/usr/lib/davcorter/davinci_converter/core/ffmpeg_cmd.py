@@ -20,12 +20,13 @@ MJPEG_Q = {"Low": "12", "Medium": "8", "High": "5", "Ultra": "2"}
 
 def scale_filter(resolution: str) -> str:
     """Scale the SHORT side to the target: works for portrait video, keeps
-    aspect (-2 = even), never upscales. Evaluated after auto-rotation."""
+    aspect (-2 = even), never upscales, and always produces even dimensions.
+    Evaluated after auto-rotation."""
     t = RESOLUTION_HEIGHTS.get(resolution)
     if not t:
         return ""
-    return (f"scale=w=if(gte(iw\\,ih)\\,-2\\,min({t}\\,iw)):"
-            f"h=if(gte(iw\\,ih)\\,min({t}\\,ih)\\,-2)")
+    return (f"scale=w=if(gte(iw\\,ih)\\,-2\\,max(2\\,trunc(min({t}\\,iw)/2)*2)):"
+            f"h=if(gte(iw\\,ih)\\,max(2\\,trunc(min({t}\\,ih)/2)*2)\\,-2)")
 
 
 def video_args(s: ConversionSettings) -> list:
@@ -83,7 +84,7 @@ def build_ffmpeg_cmd(input_file: str, output_file: str, s: ConversionSettings) -
     if audio_only:
         cmd += ["-vn", "-map", "0:a:0?"]
     else:
-        cmd += ["-map", "0:v:0?"]
+        cmd += ["-map", "0:V:0?"]
         if s.output_type == "Video only":
             cmd += ["-an"]
         else:

@@ -69,5 +69,19 @@ def check_nvenc_works() -> bool:
 
 
 def check_nvdec_support() -> bool:
-    """Does ffmpeg advertise the 'cuda' hwaccel (NVDEC)?"""
+    """Does ffmpeg advertise the 'cuda' hwaccel (NVDEC)? (Build support only.)"""
     return "cuda" in _ffmpeg_list("-hwaccels").lower()
+
+
+def check_nvdec_works() -> bool:
+    """Verify CUDA hwaccel actually initializes on a real NVIDIA GPU."""
+    try:
+        r = subprocess.run(
+            [TOOLS.ffmpeg, "-hide_banner", "-loglevel", "error",
+             "-init_hw_device", "cuda", "-f", "lavfi",
+             "-i", "color=c=black:s=64x64:d=0.1:r=25", "-f", "null", "-"],
+            capture_output=True, text=True, timeout=20,
+        )
+        return r.returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False

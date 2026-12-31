@@ -25,7 +25,10 @@ def validate_choices(s: ConversionSettings, infos: list[MediaInfo],
     audio_only = s.output_type == "Audio only"
     copy = s.video_mode.startswith("Copy")
     encoding_video = not audio_only and not copy
-    ext = get_output_extension(s.video_codec, s.output_type, s.audio_codec)
+    ext = get_output_extension(
+        s.video_codec, s.output_type, s.audio_codec,
+        video_mode=s.video_mode, convert_audio=s.convert_audio,
+    )
     name = ci.name_tag.replace("_", " ")
 
     if copy and not audio_only:
