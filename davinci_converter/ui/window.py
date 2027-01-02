@@ -1,4 +1,4 @@
-"""Main window: owns application state and wires the pages, queue and runner together."""
+"""Main window: owns application state and wires the workspace, queue and runner together."""
 
 import datetime
 import os
@@ -9,7 +9,7 @@ from dataclasses import replace
 from gi.repository import Adw, Gdk, GLib, Gio, Gtk
 
 from ..user_config import load_config, save_config
-from ..options import APP_TITLE, FREE_SPACE_MARGIN
+from ..options import APP_TITLE
 from ..core.codecs import codec_info
 from ..core.dryrun import build_plan_text
 from ..core.estimate import estimate_total
@@ -20,29 +20,32 @@ from ..core.ffmpeg_cmd import build_ffmpeg_cmd
 from ..core.jobs import (Job, JobQueue, plan_jobs, resolve_conflicts,
                          QUEUED, RUNNING, DONE, FAILED, SKIPPED, CANCELLED,
                          TERMINAL)
-from ..core.media import MediaInfo, probe_media
+from ..core.media import MediaInfo, probe_media, extract_thumbnail
 from ..core.naming import get_output_path
 from ..core.runner import Runner, write_run_log
 from ..core.settings import ConversionSettings, exists_policy
 from ..core.validation import validate_choices
-from ..helpers import format_size, get_free_mb, is_media_file
+from ..helpers import get_free_mb, is_media_file
 from .queue_page import QueuePage
-from .settings_page import SettingsPage, compare_rows, estimate_text
-from .widgets import (confirm_dialog, esc, run_on_main, show_text_window)
+from .settings_page import SettingsPage, compare_rows
+from .widgets import confirm_dialog, run_on_main, show_text_window
 
 
-def command_preview(files: list, s: ConversionSettings, folder: str) -> str:
+def command_preview(files: list, s: ConversionSettings, folder: str,
+                    active_file: str = None) -> str:
     if not files:
         return "(add a file to preview the command)"
-    first = files[0]
-    out = get_output_path(first, folder, s)
-    return shlex.join(build_ffmpeg_cmd(first, out, s))
+    target = active_file if (active_file and active_file in files) else files[0]
+    out = get_output_path(target, folder, s)
+    return shlex.join(build_ffmpeg_cmd(target, out, s))
 
 
 class ConverterWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title=APP_TITLE)
-        self.set_default_size(720, 900)
+        # Landscape video-editor workspace geometry
+        self.set_default_size(1220, 760)
+        self.set_size_request(920, 580)
 
         self.ready = False
         self._force_close = False
@@ -54,6 +57,9 @@ class ConverterWindow(Adw.ApplicationWindow):
         self.input_files: list = []
         self.media_info: dict = {}          # path -> MediaInfo (main thread only)
         self._probing: set = set()
+        self.preview_path = None
+        self.thumbnails: dict = {}          # path -> thumb path or None
+        self._thumbing: set = set()
 
         default_folder = os.path.join(os.path.expanduser("~"), "converted")
         self.output_folder = self.config.get("output_folder", default_folder)
@@ -72,25 +78,29 @@ class ConverterWindow(Adw.ApplicationWindow):
         self.toolbar_view = Adw.ToolbarView()
         self.toast_overlay.set_child(self.toolbar_view)
 
-        header = Adw.HeaderBar()
-        self.back_btn = Gtk.Button(icon_name="go-previous-symbolic")
-        self.back_btn.set_tooltip_text("Back to settings")
-        self.back_btn.connect("clicked", lambda _b: self.show_page("settings"))
-        self.back_btn.set_visible(False)
-        header.pack_start(self.back_btn)
-        self.queue_btn = Gtk.Button(label="Queue")
-        self.queue_btn.connect("clicked", lambda _b: self.show_page("queue"))
-        self.queue_btn.set_visible(False)
-        header.pack_end(self.queue_btn)
-        self.toolbar_view.add_top_bar(header)
-
-        # ---- pages ----
-        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
-        self.toolbar_view.set_content(self.stack)
+        # ---- pages (Adw.ViewStack + centered ViewSwitcher) ----
+        self.stack = Adw.ViewStack()
         self.settings_page = SettingsPage(self)
         self.queue_page = QueuePage(self)
-        self.stack.add_named(self.settings_page.widget, "settings")
-        self.stack.add_named(self.queue_page.widget, "queue")
+        self.stack.add_titled_with_icon(
+            self.settings_page.widget, "settings", "Convert", "video-x-generic-symbolic"
+        )
+        self.queue_stack_page = self.stack.add_titled_with_icon(
+            self.queue_page.widget, "queue", "Queue", "view-list-symbolic"
+        )
+        self.stack.connect("notify::visible-child-name", self._on_page_switched)
+
+        header = Adw.HeaderBar()
+        switcher = Adw.ViewSwitcher(stack=self.stack, policy=Adw.ViewSwitcherPolicy.WIDE)
+        header.set_title_widget(switcher)
+
+        open_out_btn = Gtk.Button(icon_name="folder-open-symbolic")
+        open_out_btn.set_tooltip_text("Open output folder")
+        open_out_btn.connect("clicked", lambda _b: self.open_path(self.output_folder))
+        header.pack_end(open_out_btn)
+
+        self.toolbar_view.add_top_bar(header)
+        self.toolbar_view.set_content(self.stack)
 
         drop_target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
         drop_target.connect("drop", self._on_files_dropped)
@@ -104,6 +114,7 @@ class ConverterWindow(Adw.ApplicationWindow):
 
         self.ready = True
         self.refresh_derived()
+        self.update_overall()
         self.connect("close-request", self._on_close_request)
 
         if not TOOLS.found:
@@ -111,11 +122,17 @@ class ConverterWindow(Adw.ApplicationWindow):
         else:
             self.verify_hw_async()
 
+    def _on_page_switched(self, stack, _pspec) -> None:
+        if stack.get_visible_child_name() != "settings":
+            self.settings_page.pause_playback()
+
     def _on_close_request(self, _win) -> bool:
         if self._force_close or self.queue.active_workers == 0:
+            self.settings_page.pause_playback()
             return False
 
         def _quit():
+            self.settings_page.pause_playback()
             self.runner.cancel_all()
             self._force_close = True
             self.close()
@@ -146,9 +163,9 @@ class ConverterWindow(Adw.ApplicationWindow):
             self.show_toast("Path does not exist yet")
 
     def show_page(self, name: str) -> None:
+        if name != "settings":
+            self.settings_page.pause_playback()
         self.stack.set_visible_child_name(name)
-        self.back_btn.set_visible(name == "queue")
-        self.queue_btn.set_visible(name == "settings" and bool(self.queue.snapshot()))
 
     def _show_missing_deps_idle(self):
         self.show_missing_deps_dialog()
@@ -158,9 +175,9 @@ class ConverterWindow(Adw.ApplicationWindow):
         d = Adw.MessageDialog(
             transient_for=self,
             heading="ffmpeg / ffprobe not found",
-            body="Install ffmpeg, or set its location under Advanced → FFmpeg path.\n\n"
+            body="Install ffmpeg, or set its location under More Options → FFmpeg Command & Dry Run.\n\n"
                  "Arch:  sudo pacman -S ffmpeg\n"
-                 "NixOS: add pkgs.ffmpeg-full to your environment",
+                 "NixOS: add pkgs.ffmpeg to your environment",
         )
         d.add_response("ok", "OK")
         d.present()
@@ -203,6 +220,7 @@ class ConverterWindow(Adw.ApplicationWindow):
         self.has_nvdec = check_nvdec_support() if TOOLS.found else False
         self.settings_page.set_hw_availability(self.has_nvenc, self.has_nvdec)
         self.media_info.clear()
+        self.thumbnails.clear()
         self.refresh_files_ui()
         if TOOLS.found:
             self.show_toast(f"Using {TOOLS.ffmpeg}")
@@ -221,21 +239,19 @@ class ConverterWindow(Adw.ApplicationWindow):
             return
         sp = self.settings_page
         s = sp.gather()
-        ci = codec_info(s.video_codec)
         sp.update_controls(s, self.has_nvenc, self.has_nvdec)
 
         infos = self.current_infos()
         est = estimate_total(infos, s, len(self.input_files)) if infos else None
         pending = any(p not in self.media_info for p in self.input_files)
-        sp.show_estimate(estimate_text(est, len(self.input_files), pending))
+        sp.show_estimate_summary(est, len(self.input_files), pending)
 
         warns = validate_choices(s, infos, est, get_free_mb(self.output_folder))
         sp.show_warnings([w.text for w in warns])
         sp.show_compare(compare_rows(s, infos, len(self.input_files)) if infos else [],
                         has_infos=bool(infos))
-        sp.show_command(command_preview(self.input_files, s, self.output_folder))
-        self.queue_btn.set_visible(self.stack.get_visible_child_name() == "settings"
-                                   and bool(self.queue.snapshot()))
+        sp.show_command(command_preview(self.input_files, s, self.output_folder,
+                                        self.preview_path))
 
     # ================= input files =================
 
@@ -247,32 +263,83 @@ class ConverterWindow(Adw.ApplicationWindow):
         paths = [f.get_path() for f in files if f.get_path() and is_media_file(f.get_path())]
         added = self.add_input_files(paths)
         if added:
-            self.show_toast(f"Added {added} file(s)")
+            self.show_page("settings")
+            self.show_toast(f"Added {added} clip(s)")
         return True
 
     def add_input_files(self, paths: list) -> int:
         added = 0
+        first_new = None
         for p in paths:
             p = os.path.abspath(p)
             if p not in self.input_files:
                 self.input_files.append(p)
+                if first_new is None:
+                    first_new = p
                 added += 1
         if added:
+            if self.preview_path is None:
+                self.preview_path = first_new
             self.refresh_files_ui()
         return added
 
     def clear_files(self) -> None:
         self.input_files = []
+        self.preview_path = None
         self.refresh_files_ui()
 
     def remove_file(self, path: str) -> None:
         if path in self.input_files:
+            idx = self.input_files.index(path)
             self.input_files.remove(path)
+            if self.preview_path == path:
+                if self.input_files:
+                    self.preview_path = self.input_files[min(idx, len(self.input_files) - 1)]
+                else:
+                    self.preview_path = None
             self.refresh_files_ui()
 
+    def select_preview(self, path: str) -> None:
+        if path in self.input_files and path != self.preview_path:
+            self.preview_path = path
+            self._update_preview_ui()
+            self.refresh_derived()
+
+    def _update_preview_ui(self) -> None:
+        if not self.preview_path or self.preview_path not in self.input_files:
+            self.settings_page.show_preview(None, None, None)
+            return
+        info = self.media_info.get(self.preview_path)
+        thumb = self.thumbnails.get(self.preview_path)
+        self.settings_page.show_preview(self.preview_path, info, thumb)
+
+    def _request_thumbnail(self, path: str, duration: float) -> None:
+        if not TOOLS.found or path in self.thumbnails or path in self._thumbing:
+            return
+        self._thumbing.add(path)
+
+        def worker():
+            thumb = extract_thumbnail(path, duration)
+            run_on_main(self._thumbnail_done, path, thumb)
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _thumbnail_done(self, path: str, thumb) -> None:
+        self._thumbing.discard(path)
+        self.thumbnails[path] = thumb
+        self.settings_page.update_file_row(path, self.media_info.get(path), thumb)
+        if path == self.preview_path:
+            self.settings_page.show_preview(path, self.media_info.get(path), thumb)
+
     def refresh_files_ui(self) -> None:
-        self.settings_page.show_files(self.input_files, self.media_info)
+        if self.input_files and self.preview_path not in self.input_files:
+            self.preview_path = self.input_files[0]
+        elif not self.input_files:
+            self.preview_path = None
+        self.settings_page.show_files(
+            self.input_files, self.media_info, self.thumbnails, self.preview_path
+        )
         self.probe_new_files()
+        self._update_preview_ui()
         self.refresh_derived()
 
     def probe_new_files(self) -> None:
@@ -288,9 +355,13 @@ class ConverterWindow(Adw.ApplicationWindow):
 
     def _probe_done(self, path: str, info: MediaInfo) -> None:
         self._probing.discard(path)
-        self.media_info[path] = info        # failed probes are cached too: no retry loop
-        self.settings_page.update_file_row(path, info)
+        self.media_info[path] = info
+        if info.width > 0:
+            self._request_thumbnail(path, info.duration)
+        self.settings_page.update_file_row(path, info, self.thumbnails.get(path))
         self.settings_page.show_files_summary(self.input_files, self.media_info)
+        if path == self.preview_path:
+            self._update_preview_ui()
         self.refresh_derived()
 
     def set_output_folder(self, folder: str) -> None:
@@ -310,6 +381,7 @@ class ConverterWindow(Adw.ApplicationWindow):
             self.show_missing_deps_dialog()
             return
 
+        self.settings_page.pause_playback()
         s = self.settings_page.gather()
         ci = codec_info(s.video_codec)
         if ci.hw_encoder and not self.has_nvenc:
@@ -379,6 +451,7 @@ class ConverterWindow(Adw.ApplicationWindow):
         for job in planned:
             self.queue_page.add_job(job)
         self.input_files = []
+        self.preview_path = None
         self.refresh_files_ui()
         self.show_page("queue")
         self.update_overall()
@@ -407,12 +480,14 @@ class ConverterWindow(Adw.ApplicationWindow):
     # ================= queue actions (main thread) =================
 
     def update_overall(self) -> None:
-        self.queue_page.update_overall(self.queue.snapshot(),
+        jobs = self.queue.snapshot()
+        self.queue_page.update_overall(jobs,
                                        self.queue.active_workers,
                                        self.runner.batch_started,
                                        self.runner.batch_initial_done)
-        self.queue_btn.set_visible(self.stack.get_visible_child_name() == "settings"
-                                   and bool(self.queue.snapshot()))
+        active_or_queued = sum(1 for j in jobs if j.status in (QUEUED, RUNNING))
+        self.queue_stack_page.set_badge_number(active_or_queued)
+        self.queue_stack_page.set_needs_attention(self.queue.active_workers > 0)
 
     def _on_job_update(self, job: Job) -> None:
         self.queue_page.update_job(job)
@@ -483,6 +558,18 @@ class ConverterWindow(Adw.ApplicationWindow):
             heading = "Finished with problems"
             body = (f"✅ Done: {counts[DONE]}\n❌ Failed: {counts[FAILED]}\n"
                     f"⚠️ Cancelled: {counts[CANCELLED]}\n⏭ Skipped: {counts[SKIPPED]}")
+
+        # Desktop notification (useful when converting in the background)
+        app = self.get_application()
+        if app is not None:
+            try:
+                notif = Gio.Notification.new(heading)
+                notif.set_body(body)
+                notif.set_icon(Gio.ThemedIcon.new("video-x-generic"))
+                app.send_notification("batch-complete", notif)
+            except Exception:
+                pass
+
         d = Adw.MessageDialog(transient_for=self, heading=heading,
                               body=f"{body}\n\n📁 {self.output_folder}")
         d.add_response("open_folder", "Open Folder")

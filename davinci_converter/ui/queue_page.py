@@ -1,9 +1,8 @@
-"""The queue / progress screen. Renders jobs; all actions go back to the window."""
+"""The queue / progress screen. Renders jobs cleanly in the landscape workspace."""
 
 from dataclasses import dataclass
-from types import SimpleNamespace
 
-from gi.repository import Adw, Gtk, Pango
+from gi.repository import Adw, Gtk
 
 from ..core.jobs import (Job, QUEUED, RUNNING, DONE, FAILED, SKIPPED, CANCELLED,
                          TERMINAL)
@@ -40,28 +39,34 @@ class QueuePage:
         self.widget = self._build()
 
     def _build(self):
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
-                      margin_top=18, margin_bottom=18, margin_start=18, margin_end=18)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12,
+                      margin_top=16, margin_bottom=16, margin_start=20, margin_end=20)
 
-        self.title = Gtk.Label(label="Queue", xalign=0)
-        self.title.add_css_class("title-2")
-        box.append(self.title)
+        # Top summary & controls card
+        summary_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        summary_card.add_css_class("card")
 
-        self.progress_bar = Gtk.ProgressBar(show_text=True)
-        box.append(self.progress_bar)
-        self.progress_status = Gtk.Label(label="", xalign=0, wrap=True)
-        box.append(self.progress_status)
-        self.progress_eta = Gtk.Label(label="", xalign=0)
+        card_inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10,
+                             margin_top=14, margin_bottom=14, margin_start=16, margin_end=16)
+
+        top_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        titles_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2,
+                             hexpand=True, valign=Gtk.Align.CENTER)
+        self.title = Gtk.Label(label="Render Queue", xalign=0)
+        self.title.add_css_class("title-3")
+        self.progress_status = Gtk.Label(label="Queue is empty", xalign=0, wrap=True)
+        self.progress_status.add_css_class("dim-label")
+        self.progress_status.add_css_class("caption")
+        titles_box.append(self.title)
+        titles_box.append(self.progress_status)
+        top_bar.append(titles_box)
+
+        self.progress_eta = Gtk.Label(label="", xalign=1, valign=Gtk.Align.CENTER)
         self.progress_eta.add_css_class("dim-label")
-        box.append(self.progress_eta)
+        self.progress_eta.add_css_class("caption")
+        top_bar.append(self.progress_eta)
 
-        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
-        self.listbox.add_css_class("boxed-list")
-        sc = Gtk.ScrolledWindow(vexpand=True, min_content_height=200)
-        sc.set_child(self.listbox)
-        box.append(sc)
-
-        btns = Gtk.Box(spacing=8)
+        btns = Gtk.Box(spacing=8, valign=Gtk.Align.CENTER)
         self.start_btn = Gtk.Button(label="Start Queue")
         self.start_btn.add_css_class("suggested-action")
         self.start_btn.connect("clicked", lambda _b: self.win.start_queue())
@@ -74,12 +79,42 @@ class QueuePage:
         cancel_btn.connect("clicked", lambda _b: self.win.cancel_all())
         for b in (self.start_btn, retry_btn, clear_btn, cancel_btn):
             btns.append(b)
-        box.append(btns)
+        top_bar.append(btns)
+        card_inner.append(top_bar)
 
-        expander = Gtk.Expander(label="ffmpeg log")
+        self.progress_bar = Gtk.ProgressBar(show_text=True)
+        card_inner.append(self.progress_bar)
+        summary_card.append(card_inner)
+        box.append(summary_card)
+
+        # Job list (with clean empty placeholder)
+        self.list_stack = Gtk.Stack(vexpand=True)
+        empty_state = Adw.StatusPage(
+            icon_name="view-list-symbolic",
+            title="No Jobs in Queue",
+            description="Select clips in the Convert tab and click Convert Now or Add to Queue.",
+        )
+        empty_btn = Gtk.Button(label="Go to Convert", halign=Gtk.Align.CENTER)
+        empty_btn.add_css_class("pill")
+        empty_btn.connect("clicked", lambda _b: self.win.show_page("settings"))
+        empty_state.set_child(empty_btn)
+        self.list_stack.add_named(empty_state, "empty")
+
+        self.listbox = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        self.listbox.add_css_class("boxed-list")
+        sc = Gtk.ScrolledWindow(vexpand=True, min_content_height=220)
+        sc.set_child(self.listbox)
+        self.list_stack.add_named(sc, "list")
+        self.list_stack.set_visible_child_name("empty")
+        box.append(self.list_stack)
+
+        # Collapsible FFmpeg console log
+        expander = Gtk.Expander(label="FFmpeg Console Output")
         self.log_buffer = Gtk.TextBuffer()
         self.log_view = Gtk.TextView(buffer=self.log_buffer, editable=False, monospace=True,
                                      wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        for m in ("top", "bottom", "left", "right"):
+            getattr(self.log_view, f"set_{m}_margin")(8)
         self.log_end_mark = self.log_buffer.create_mark(
             "end", self.log_buffer.get_end_iter(), False)
         log_sc = Gtk.ScrolledWindow(min_content_height=140)
@@ -102,7 +137,7 @@ class QueuePage:
         icon = Gtk.Image()
         row.add_prefix(icon)
         bar = Gtk.ProgressBar(valign=Gtk.Align.CENTER)
-        bar.set_size_request(100, -1)
+        bar.set_size_request(120, -1)
 
         def btn(icon_name, tip, cb):
             b = Gtk.Button(icon_name=icon_name, valign=Gtk.Align.CENTER)
@@ -166,11 +201,12 @@ class QueuePage:
     def update_overall(self, jobs: list, active_workers: int, batch_started,
                        batch_initial_done: int = 0) -> None:
         n = len(jobs)
-        self.title.set_label(f"Queue — {n} file(s)")
+        self.list_stack.set_visible_child_name("list" if n else "empty")
+        self.title.set_label(f"Render Queue ({n})" if n else "Render Queue")
         if not n:
             self.progress_bar.set_fraction(0)
-            self.progress_bar.set_text("")
-            self.progress_status.set_label("Queue is empty")
+            self.progress_bar.set_text("0 / 0")
+            self.progress_status.set_label("No active conversions")
             self.progress_eta.set_label("")
             self.start_btn.set_sensitive(False)
             return
@@ -179,22 +215,22 @@ class QueuePage:
         frac = total_prog / n
         done = sum(1 for j in jobs if j.status in TERMINAL)
         self.progress_bar.set_fraction(frac)
-        self.progress_bar.set_text(f"{done}/{n}")
+        self.progress_bar.set_text(f"{done} / {n} completed")
         running = [j for j in jobs if j.status == RUNNING]
         if running:
-            self.progress_status.set_label("Now: " + ", ".join(
+            self.progress_status.set_label("Encoding: " + ", ".join(
                 f"{j.input_path.rsplit('/', 1)[-1]} ({int(j.progress * 100)}%)"
                 for j in running))
         else:
             queued = sum(1 for j in jobs if j.status == QUEUED)
-            self.progress_status.set_label(f"Idle — {queued} waiting" if queued else "All done")
+            self.progress_status.set_label(f"Paused — {queued} waiting" if queued else "All jobs finished")
         batch_n = max(1, n - batch_initial_done)
         batch_frac = max(0.0, min(1.0, (total_prog - batch_initial_done) / batch_n))
         if running and batch_started and batch_frac > 0.02:
             import time
             elapsed = time.monotonic() - batch_started
             self.progress_eta.set_label(
-                f"Estimated time remaining: {format_time(elapsed * (1 - batch_frac) / batch_frac)}")
+                f"ETA {format_time(elapsed * (1 - batch_frac) / batch_frac)}")
         else:
             self.progress_eta.set_label("")
         self.start_btn.set_sensitive(active_workers == 0 and any(j.status == QUEUED for j in jobs))
